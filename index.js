@@ -3,24 +3,24 @@ require("dotenv").config();
 const express = require("express");
 const cors = require("cors");
 const jwt = require("jsonwebtoken");
-const { MongoClient, ObjectId } = require("mongodb");
+const { MongoClient, ObjectId, ServerApiVersion } = require("mongodb");
 
 const app = express();
 const port = process.env.PORT || 5000;
 
-// Middleware
 app.use(cors());
 app.use(express.json());
 
-// MongoDB Connection
-const uri = `mongodb+srv://${process.env.DB_USER}:${process.env.DB_PASS}@phlearner.tk4afnk.mongodb.net/`;
-const client = new MongoClient(uri);
+const uri = `mongodb+srv://${process.env.DB_USER}:${process.env.DB_PASS}@cluster0.l3osxvh.mongodb.net/?retryWrites=true&w=majority`;
+const client = new MongoClient(uri, {
+  serverApi: { version: ServerApiVersion.v1, strict: true, deprecationErrors: true },
+});
 
 // JWT Middleware
 function verifyJWT(req, res, next) {
-  const token = req.headers.authorization?.split(" ")[1];
-  if (!token) return res.status(401).send({ message: "Unauthorized" });
-
+  const authHeader = req.headers.authorization;
+  if (!authHeader) return res.status(401).send({ message: "Unauthorized" });
+  const token = authHeader.split(" ")[1];
   jwt.verify(token, process.env.JWT_SECRET, (err, decoded) => {
     if (err) return res.status(403).send({ message: "Forbidden" });
     req.decoded = decoded;
@@ -28,60 +28,44 @@ function verifyJWT(req, res, next) {
   });
 }
 
-// Run Server
 async function run() {
   try {
     await client.connect();
-    console.log("✅ MongoDB Connected Successfully");
+    console.log("MongoDB Connected");
 
-    const db = client.db("MatrimonyDB");
-
-    // Collections
+    const db = client.db("matrimonyDB");
     const userCol = db.collection("users");
     const biodataCol = db.collection("biodatas");
     const counterCol = db.collection("counters");
     const successCol = db.collection("successStories");
+    const contactCol = db.collection("contactRequests");
+    const favCol = db.collection("favourites");
 
-    /* ====================================================
-       🔐 AUTH ROUTES
-    ==================================================== */
-
-    // Generate JWT
+    // ---------------- JWT ----------------
     app.post("/jwt", (req, res) => {
-      const token = jwt.sign(
-        { email: req.body.email },
-        process.env.JWT_SECRET,
-        { expiresIn: "5h" }
-      );
+      const { email } = req.body;
+      if (!email) return res.status(400).send({ message: "Email required" });
+      const token = jwt.sign({ email }, process.env.JWT_SECRET, { expiresIn: "5h" });
       res.send({ token });
     });
 
-    // Register or Update User
+    // ---------------- Users ----------------
     app.post("/users", async (req, res) => {
-      const { email, name, role } = req.body;
-
-      const userData = {
-        email,
-        name,
-        role: role || "user",
-        updatedAt: new Date(),
-      };
-
-      const result = await userCol.updateOne(
-        { email },
-        { $set: userData },
-        { upsert: true }
-      );
-
+      const { email, name, role, premium } = req.body;
+      if (!email || !name) return res.status(400).send({ message: "Email & Name required" });
+      const userData = { email, name, role: role || "user", premium: premium || false, updatedAt: new Date() };
+      const result = await userCol.updateOne({ email }, { $set: userData }, { upsert: true });
       res.send(result);
     });
 
-    /* ====================================================
-       📄 BIODATA ROUTES
-    ==================================================== */
+    app.get("/users/:email", async (req, res) => {
+      const email = req.params.email;
+      const user = await userCol.findOne({ email });
+      res.send({ role: user?.role || "user", premium: user?.premium || false });
+    });
 
-    // Auto Increment
-    async function getNextId() {
+    // ---------------- Biodata ----------------
+    async function getNextBiodataId() {
       const result = await counterCol.findOneAndUpdate(
         { _id: "biodataId" },
         { $inc: { seq: 1 } },
@@ -90,65 +74,86 @@ async function run() {
       return result.value.seq;
     }
 
-    // Add Biodata
     app.post("/biodatas", verifyJWT, async (req, res) => {
       const biodata = req.body;
-      biodata.biodataId = await getNextId();
+      biodata.biodataId = await getNextBiodataId();
       biodata.ownerEmail = req.decoded.email;
       biodata.createdAt = new Date();
-
       const result = await biodataCol.insertOne(biodata);
       res.send(result);
     });
 
-    // Get All Biodatas
     app.get("/biodatas", async (req, res) => {
-      const data = await biodataCol.find().toArray();
-      res.send(data);
+      const { page = 1, limit = 20, sort = "asc", gender, minAge, maxAge, permanentDivision } = req.query;
+      const query = {};
+      if (gender) query.biodataType = gender;
+      if (minAge || maxAge) query.age = {};
+      if (minAge) query.age.$gte = Number(minAge);
+      if (maxAge) query.age.$lte = Number(maxAge);
+      if (permanentDivision) query.permanentDivision = permanentDivision;
+
+      const skip = (Number(page) - 1) * Number(limit);
+      const sortOrder = sort === "asc" ? 1 : -1;
+
+      const total = await biodataCol.countDocuments(query);
+      const biodatas = await biodataCol.find(query).sort({ age: sortOrder }).skip(skip).limit(Number(limit)).toArray();
+      res.send({ biodatas, total });
     });
 
-    // Get Single Biodata
-    app.get("/biodatas/:id", async (req, res) => {
+    app.get("/biodatas/:id", verifyJWT, async (req, res) => {
       const id = req.params.id;
-      if (!ObjectId.isValid(id))
-        return res.status(400).send({ error: "Invalid ID" });
-
-      const item = await biodataCol.findOne({ _id: new ObjectId(id) });
-      res.send(item);
+      if (!ObjectId.isValid(id)) return res.status(400).send({ error: "Invalid ID" });
+      const biodata = await biodataCol.findOne({ _id: new ObjectId(id) });
+      res.send(biodata);
     });
 
-    /* ====================================================
-       ❤️ SUCCESS STORIES
-    ==================================================== */
+    // ---------------- Favourites ----------------
+    app.post("/favourites", verifyJWT, async (req, res) => {
+      const { biodataId } = req.body;
+      const userEmail = req.decoded.email;
+      const exists = await favCol.findOne({ biodataId, userEmail });
+      if (exists) return res.status(400).send({ message: "Already added" });
+      const result = await favCol.insertOne({ biodataId, userEmail, createdAt: new Date() });
+      res.send(result);
+    });
 
-    // Add Story
+    app.get("/favourites", verifyJWT, async (req, res) => {
+      const userEmail = req.decoded.email;
+      const favs = await favCol.find({ userEmail }).toArray();
+      res.send(favs);
+    });
+
+    // ---------------- Contact Requests ----------------
+    app.post("/contact-requests", verifyJWT, async (req, res) => {
+      const request = { ...req.body, userEmail: req.decoded.email, status: "Pending", createdAt: new Date() };
+      const result = await contactCol.insertOne(request);
+      res.send(result);
+    });
+
+    app.get("/contact-requests", verifyJWT, async (req, res) => {
+      const userEmail = req.decoded.email;
+      const requests = await contactCol.find({ userEmail }).toArray();
+      res.send(requests);
+    });
+
+    // ---------------- Success Stories ----------------
     app.post("/success-stories", verifyJWT, async (req, res) => {
       const story = { ...req.body, createdAt: new Date() };
       const result = await successCol.insertOne(story);
       res.send(result);
     });
 
-    // Get All Stories
     app.get("/success-stories", async (req, res) => {
-      const list = await successCol.find().toArray();
-      res.send(list);
+      const stories = await successCol.find().sort({ createdAt: -1 }).toArray();
+      res.send(stories);
     });
 
-    /* ====================================================
-       HOME ROUTE
-    ==================================================== */
+    // ---------------- Root ----------------
+    app.get("/", (req, res) => res.send("LifeBondz Matrimony Server Running"));
 
-    app.get("/", (req, res) => {
-      res.send("💖 LifeBondz Matrimony Server Running Perfectly!");
-    });
-
-    // Start Server
-    app.listen(port, () => {
-      console.log(`🚀 Server Live at http://localhost:${port}`);
-    });
-
-  } catch (error) {
-    console.error("❌ Server Error:", error);
+    app.listen(port, () => console.log(`Server running at ${port}`));
+  } catch (err) {
+    console.error(err);
   }
 }
 
